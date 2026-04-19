@@ -148,6 +148,36 @@ def baseline_adam(H_rx, G_tx, W, T, cfg: SIMConfig, n_iters=200):
         losses.append(loss.item())
     return theta.detach(), losses
 
+# ============================================================
+# 5b. Fair comparison: extract per-iteration losses from unfolded model
+# ============================================================
+def unfolded_trajectory(model: "UnfoldedSIM", H_rx, G_tx, T):
+    """
+    Run a trained unfolded model and record the loss AT EACH of its K steps.
+    Mirrors UnfoldedSIM.forward, but logs the objective after every update.
+    Used for plotting iteration-matched convergence against the Adam baseline.
+    """
+    cfg = model.cfg
+    theta = torch.zeros(cfg.L, cfg.M, requires_grad=True)
+    losses = [objective(theta, H_rx, G_tx, model.W, T).item()]  # step 0
+    for k in range(cfg.K_unfold):
+        loss = objective(theta, H_rx, G_tx, model.W, T)
+        grad = torch.autograd.grad(loss, theta, create_graph=False)[0]
+        theta = (theta - model.alphas[k].detach() * grad).detach().requires_grad_(True)
+        losses.append(objective(theta, H_rx, G_tx, model.W, T).item())
+    return theta.detach(), losses
+
+
+def random_baseline_loss(H_rx, G_tx, W, T, cfg: SIMConfig, n_samples=100):
+    """
+    'Do nothing intelligent' floor: sample random phases, report mean loss.
+    This is what the objective looks like with zero optimisation effort.
+    """
+    losses = []
+    for _ in range(n_samples):
+        theta = torch.rand(cfg.L, cfg.M) * 2 * np.pi
+        losses.append(objective(theta, H_rx, G_tx, W, T).item())
+    return float(np.mean(losses)), float(np.std(losses))
 
 # ============================================================
 # 6. Deep-unfolded network: K gradient steps, learnable step sizes
@@ -203,7 +233,7 @@ def train_unfolded(model: UnfoldedSIM, cfg: SIMConfig):
 
 
 # ============================================================
-# 7. Main — sanity check run
+# 7. Main — Day 1 smoke + Day 2 iteration-matched comparison
 # ============================================================
 if __name__ == "__main__":
     torch.manual_seed(0)
@@ -214,30 +244,65 @@ if __name__ == "__main__":
     W = build_propagation_matrix(cfg)
     print(f"  W shape = {W.shape}, W.abs().mean() = {W.abs().mean():.4f}")
 
-    print("\n--- Single-channel baseline (Adam) ---")
-    H_rx = random_channel(cfg.N_rx, cfg.M)
-    G_tx = random_channel(cfg.M, cfg.N_tx)
-    T = torch.eye(cfg.N_rx, cfg.N_tx, dtype=torch.complex64)
-    _, losses_adam = baseline_adam(H_rx, G_tx, W, T, cfg, n_iters=200)
-    print(f"  Adam final loss after 200 iters = {losses_adam[-1]:.4f}")
-
+    # -------- Train the unfolded model once --------
     print("\n--- Training unfolded model ---")
     model = UnfoldedSIM(cfg, W)
-    history = train_unfolded(model, cfg)
+    training_history = train_unfolded(model, cfg)
 
-    # Quick plot
-    fig, ax = plt.subplots(1, 2, figsize=(10, 4))
-    ax[0].plot(losses_adam)
-    ax[0].set_title("Adam baseline (single channel)")
-    ax[0].set_xlabel("Iteration")
-    ax[0].set_ylabel("Loss")
-    ax[0].set_yscale("log")
+    # -------- Fixed test channel for head-to-head comparison --------
+    print("\n--- Evaluating on held-out test channel ---")
+    torch.manual_seed(999)  # different seed from training
+    H_test = random_channel(cfg.N_rx, cfg.M)
+    G_test = random_channel(cfg.M, cfg.N_tx)
+    T_test = torch.eye(cfg.N_rx, cfg.N_tx, dtype=torch.complex64)
 
-    ax[1].plot(history)
-    ax[1].set_title(f"Unfolded ({cfg.K_unfold} iters) — training")
-    ax[1].set_xlabel("Epoch")
-    ax[1].set_ylabel("Mean final loss")
-    ax[1].set_yscale("log")
+    # 1) Random baseline
+    rand_mean, rand_std = random_baseline_loss(H_test, G_test, W, T_test, cfg)
+    print(f"  Random phases:     mean loss = {rand_mean:.4f} (±{rand_std:.4f})")
+
+    # 2) Adam matched to K_unfold iterations
+    _, adam_short_losses = baseline_adam(H_test, G_test, W, T_test, cfg,
+                                         n_iters=cfg.K_unfold)
+    print(f"  Adam K={cfg.K_unfold}:   final loss = {adam_short_losses[-1]:.4f}")
+
+    # 3) Adam run for much longer as an optimistic reference
+    _, adam_long_losses = baseline_adam(H_test, G_test, W, T_test, cfg,
+                                        n_iters=200)
+    print(f"  Adam K=200:        final loss = {adam_long_losses[-1]:.4f}")
+
+    # 4) Unfolded model's per-iteration trajectory on the same channel
+    _, unfolded_losses = unfolded_trajectory(model, H_test, G_test, T_test)
+    print(f"  Unfolded K={cfg.K_unfold}: final loss = {unfolded_losses[-1]:.4f}")
+
+    # -------- Plot: iteration-matched comparison --------
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+
+    ax = axes[0]
+    iters_short = range(len(unfolded_losses))
+    ax.plot(iters_short, unfolded_losses, 'o-', label=f"Unfolded (K={cfg.K_unfold}, trained)")
+    ax.plot(range(len(adam_short_losses) + 1)[1:], adam_short_losses,
+            's-', label=f"Adam (K={cfg.K_unfold})")
+    ax.axhline(rand_mean, ls='--', color='gray', label='Random phases (mean)')
+    ax.fill_between(iters_short, rand_mean - rand_std, rand_mean + rand_std,
+                    alpha=0.15, color='gray')
+    ax.set_xlabel("Iteration")
+    ax.set_ylabel("Loss")
+    ax.set_title(f"Iteration-matched comparison (K={cfg.K_unfold})")
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+    ax = axes[1]
+    ax.plot(adam_long_losses, label="Adam (K=200, reference)")
+    ax.axhline(unfolded_losses[-1], ls='-', color='C0',
+               label=f"Unfolded final (K={cfg.K_unfold})")
+    ax.axhline(rand_mean, ls='--', color='gray', label='Random phases')
+    ax.set_xlabel("Iteration")
+    ax.set_ylabel("Loss")
+    ax.set_title("Unfolded vs Adam at full convergence")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    ax.set_yscale('log')
+
     plt.tight_layout()
-    plt.savefig("convergence.png", dpi=150)
-    print("\nSaved convergence.png")
+    plt.savefig("comparison.png", dpi=150)
+    print("\nSaved comparison.png")
