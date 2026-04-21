@@ -197,8 +197,18 @@ class UnfoldedSIM(nn.Module):
 
     def forward(self, H_rx, G_tx, T):
         cfg = self.cfg
-        # Start from zero phases
         theta = torch.zeros(cfg.L, cfg.M, requires_grad=True)
+        # Need grad enabled even inside no_grad() contexts for inner gradient step
+        if not torch.is_grad_enabled():
+            torch.set_grad_enabled(True)
+            try:
+                return self._forward_inner(H_rx, G_tx, T, theta)
+            finally:
+                torch.set_grad_enabled(False)
+        return self._forward_inner(H_rx, G_tx, T, theta)
+
+    def _forward_inner(self, H_rx, G_tx, T, theta):
+        cfg = self.cfg
         for k in range(cfg.K_unfold):
             loss = objective(theta, H_rx, G_tx, self.W, T)
             # Manual gradient step — we need to keep the graph so the
@@ -208,29 +218,291 @@ class UnfoldedSIM(nn.Module):
         return theta
 
 
-def train_unfolded(model: UnfoldedSIM, cfg: SIMConfig):
-    """Train the unfolded model over random channel realisations."""
+def train_unfolded(model: UnfoldedSIM, cfg: SIMConfig, n_test=200):
+    """
+    Train the unfolded model on random channels (training set, freshly
+    sampled each epoch). Evaluate on a FIXED test set of channels the
+    model never trains on — this is the proper generalisation check.
+    """
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
-    history = []
+
+    # Fixed test set — generated once with a dedicated seed
+    torch.manual_seed(12345)
+    test_channels = []
+    for _ in range(n_test):
+        H = random_channel(cfg.N_rx, cfg.M)
+        G = random_channel(cfg.M, cfg.N_tx)
+        T = torch.eye(cfg.N_rx, cfg.N_tx, dtype=torch.complex64)
+        test_channels.append((H, G, T))
+    torch.manual_seed(0)  # reset for training
+
+    train_history = []
+    test_history = []
     for epoch in range(cfg.n_epochs):
+        # --- Training ---
         epoch_losses = []
         for _ in range(cfg.batch_size):
             H_rx = random_channel(cfg.N_rx, cfg.M)
             G_tx = random_channel(cfg.M, cfg.N_tx)
-            # Target: identity-like precoding (you can pick a better T)
             T = torch.eye(cfg.N_rx, cfg.N_tx, dtype=torch.complex64)
-
             opt.zero_grad()
             theta_star = model(H_rx, G_tx, T)
             final_loss = objective(theta_star, H_rx, G_tx, model.W, T)
             final_loss.backward()
             opt.step()
             epoch_losses.append(final_loss.item())
-        mean_loss = np.mean(epoch_losses)
-        history.append(mean_loss)
-        print(f"Epoch {epoch+1:3d}/{cfg.n_epochs}  mean loss = {mean_loss:.4f}")
-    return history
+        mean_train = float(np.mean(epoch_losses))
+        train_history.append(mean_train)
 
+        # --- Test evaluation (no grad, no training) ---
+        with torch.no_grad():
+            # --- Test evaluation (requires grad for internal unfolding steps) ---
+            test_losses = []
+            for H, G, T in test_channels:
+                theta_star = model(H, G, T)
+                loss = objective(theta_star, H, G, model.W, T)
+                test_losses.append(loss.item())
+            mean_test = float(np.mean(test_losses))
+            test_history.append(mean_test)
+
+        print(f"Epoch {epoch+1:3d}/{cfg.n_epochs}  train = {mean_train:.4f}  test = {mean_test:.4f}")
+
+    return train_history, test_history
+
+# ============================================================
+# 8. Sensitivity sweep: performance vs number of SIM layers
+# ============================================================
+def sweep_layer_count(layer_counts, cfg_base: SIMConfig, n_test=100):
+    """
+    For each L in layer_counts, retrain the unfolded model from scratch
+    and record the final test loss. Also record Adam-K10 and Adam-K200
+    baselines on the same test channels for reference.
+    """
+    results = {
+        "L": [],
+        "unfolded": [],
+        "adam_k10": [],
+        "adam_k200": [],
+        "random": [],
+    }
+
+    for L in layer_counts:
+        print(f"\n========== Sweep: L = {L} ==========")
+        # Clone config with new L
+        cfg = SIMConfig()
+        cfg.L = L
+        cfg.N_tx = cfg_base.N_tx
+        cfg.N_rx = cfg_base.N_rx
+        cfg.M = cfg_base.M
+        cfg.K_unfold = cfg_base.K_unfold
+        cfg.batch_size = cfg_base.batch_size
+        cfg.n_epochs = cfg_base.n_epochs
+
+        torch.manual_seed(0)
+        np.random.seed(0)
+        W = build_propagation_matrix(cfg)
+
+        # Train unfolded model
+        model = UnfoldedSIM(cfg, W)
+        _, _ = train_unfolded(model, cfg, n_test=n_test)
+
+        # Evaluate all methods on a fresh test set with a fixed seed
+        torch.manual_seed(99999)
+        test_losses_unf = []
+        test_losses_a10 = []
+        test_losses_a200 = []
+        test_losses_rand = []
+        for _ in range(n_test):
+            H = random_channel(cfg.N_rx, cfg.M)
+            G = random_channel(cfg.M, cfg.N_tx)
+            T = torch.eye(cfg.N_rx, cfg.N_tx, dtype=torch.complex64)
+
+            # Unfolded
+            theta_unf = model(H, G, T)
+            test_losses_unf.append(objective(theta_unf, H, G, W, T).item())
+
+            # Adam K=10
+            _, loss_k10 = baseline_adam(H, G, W, T, cfg, n_iters=cfg.K_unfold)
+            test_losses_a10.append(loss_k10[-1])
+
+            # Adam K=200 (fewer reps to save time, same seed)
+            _, loss_k200 = baseline_adam(H, G, W, T, cfg, n_iters=200)
+            test_losses_a200.append(loss_k200[-1])
+
+            # Random
+            r_mean, _ = random_baseline_loss(H, G, W, T, cfg, n_samples=20)
+            test_losses_rand.append(r_mean)
+
+        results["L"].append(L)
+        results["unfolded"].append(np.mean(test_losses_unf))
+        results["adam_k10"].append(np.mean(test_losses_a10))
+        results["adam_k200"].append(np.mean(test_losses_a200))
+        results["random"].append(np.mean(test_losses_rand))
+
+        print(f"L={L}: unfolded={results['unfolded'][-1]:.3f}  "
+              f"adam10={results['adam_k10'][-1]:.3f}  "
+              f"adam200={results['adam_k200'][-1]:.3f}  "
+              f"random={results['random'][-1]:.3f}")
+
+    return results
+
+
+def plot_layer_sweep(results, save_path="layer_sweep.pdf"):
+    """Plot final test loss vs number of SIM layers."""
+    plt.figure(figsize=(6, 4))
+    Ls = results["L"]
+    plt.plot(Ls, results["unfolded"], 'o-', color='#1f77b4',
+             label='Unfolded (K=10)', markerfacecolor='white',
+             markeredgewidth=1.5, linewidth=1.8)
+    plt.plot(Ls, results["adam_k10"], 's-', color='#d62728',
+             label='Adam (K=10)', markerfacecolor='white',
+             markeredgewidth=1.5, linewidth=1.8)
+    plt.plot(Ls, results["adam_k200"], '^-', color='#2ca02c',
+             label='Adam (K=200)', markerfacecolor='white',
+             markeredgewidth=1.5, linewidth=1.8)
+    plt.plot(Ls, results["random"], '--', color='gray',
+             label='Random phases', linewidth=1.2)
+    plt.xlabel('Number of SIM layers $L$')
+    plt.ylabel(r'Test loss $\mathcal{L}(\boldsymbol{\theta}^*)$')
+    plt.title('Effect of SIM layer count on precoding performance')
+    plt.yscale('log')
+    plt.legend(loc='best', framealpha=0.95)
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(save_path, bbox_inches='tight')
+    plt.savefig(save_path.replace('.pdf', '.png'), dpi=300, bbox_inches='tight')
+    print(f"Saved {save_path}")
+
+    # ============================================================
+# 9. Wall-clock timing + discrete phase quantisation experiments
+# ============================================================
+import time
+
+
+def timing_comparison(model, cfg: SIMConfig, n_channels=50):
+    """
+    Measure wall-clock inference time per channel for each method.
+    Reports mean ± std in milliseconds. This converts the 'iteration-matched'
+    claim into a real-world deployment-relevant metric.
+    """
+    torch.manual_seed(77777)
+    channels = []
+    for _ in range(n_channels):
+        H = random_channel(cfg.N_rx, cfg.M)
+        G = random_channel(cfg.M, cfg.N_tx)
+        T = torch.eye(cfg.N_rx, cfg.N_tx, dtype=torch.complex64)
+        channels.append((H, G, T))
+
+    # Warm-up (first call is always slower due to graph building)
+    _ = model(channels[0][0], channels[0][1], channels[0][2])
+    _, _ = baseline_adam(channels[0][0], channels[0][1], model.W,
+                         channels[0][2], cfg, n_iters=10)
+
+    def time_method(method_fn):
+        times = []
+        for H, G, T in channels:
+            t0 = time.perf_counter()
+            method_fn(H, G, T)
+            t1 = time.perf_counter()
+            times.append((t1 - t0) * 1000)  # ms
+        return float(np.mean(times)), float(np.std(times))
+
+    unf_mean, unf_std = time_method(lambda H, G, T: model(H, G, T))
+    a10_mean, a10_std = time_method(
+        lambda H, G, T: baseline_adam(H, G, model.W, T, cfg, n_iters=10)
+    )
+    a200_mean, a200_std = time_method(
+        lambda H, G, T: baseline_adam(H, G, model.W, T, cfg, n_iters=200)
+    )
+
+    print("\n--- Wall-clock inference time per channel ---")
+    print(f"  Unfolded (K=10):  {unf_mean:6.2f} ± {unf_std:5.2f} ms")
+    print(f"  Adam (K=10):      {a10_mean:6.2f} ± {a10_std:5.2f} ms")
+    print(f"  Adam (K=200):     {a200_mean:6.2f} ± {a200_std:5.2f} ms")
+    print(f"  Speedup vs Adam-K200: {a200_mean / unf_mean:.1f}x")
+
+    return {
+        "unfolded": (unf_mean, unf_std),
+        "adam_k10": (a10_mean, a10_std),
+        "adam_k200": (a200_mean, a200_std),
+        "speedup": a200_mean / unf_mean,
+    }
+
+
+def quantise_phases(theta, n_bits):
+    """Quantise phase values to 2^n_bits discrete levels in [0, 2*pi)."""
+    n_levels = 2 ** n_bits
+    levels = torch.linspace(0, 2 * np.pi, n_levels + 1)[:-1]
+    # Wrap theta into [0, 2*pi)
+    theta_wrapped = theta % (2 * np.pi)
+    # Find nearest level for each entry
+    diffs = (theta_wrapped.unsqueeze(-1) - levels).abs()
+    nearest = diffs.argmin(dim=-1)
+    return levels[nearest]
+
+
+def discrete_phase_study(model, cfg: SIMConfig, bit_levels=(1, 2, 3, 4),
+                          n_channels=100):
+    """
+    Evaluate the unfolded solver under discrete phase-shift constraints.
+    Quantises the learned phases to 2^n_bits levels and measures the
+    resulting loss degradation.
+    """
+    torch.manual_seed(88888)
+    channels = []
+    for _ in range(n_channels):
+        H = random_channel(cfg.N_rx, cfg.M)
+        G = random_channel(cfg.M, cfg.N_tx)
+        T = torch.eye(cfg.N_rx, cfg.N_tx, dtype=torch.complex64)
+        channels.append((H, G, T))
+
+    results = {"bits": ["continuous"] + list(bit_levels), "loss_mean": [], "loss_std": []}
+
+    # Continuous baseline (no quantisation)
+    losses_cont = []
+    for H, G, T in channels:
+        theta_star = model(H, G, T)
+        losses_cont.append(objective(theta_star, H, G, model.W, T).item())
+    results["loss_mean"].append(float(np.mean(losses_cont)))
+    results["loss_std"].append(float(np.std(losses_cont)))
+    print(f"\n--- Discrete phase quantisation study ---")
+    print(f"  Continuous:  {results['loss_mean'][0]:.3f} ± {results['loss_std'][0]:.3f}")
+
+    # Quantised variants
+    for n_bits in bit_levels:
+        losses_q = []
+        for H, G, T in channels:
+            theta_star = model(H, G, T)
+            theta_q = quantise_phases(theta_star.detach(), n_bits)
+            losses_q.append(objective(theta_q, H, G, model.W, T).item())
+        results["loss_mean"].append(float(np.mean(losses_q)))
+        results["loss_std"].append(float(np.std(losses_q)))
+        print(f"  {n_bits}-bit ({2**n_bits} levels): "
+              f"{results['loss_mean'][-1]:.3f} ± {results['loss_std'][-1]:.3f}")
+
+    return results
+
+
+def plot_discrete_phase(results, save_path="discrete_phase.pdf"):
+    """Bar chart of loss vs phase bit-resolution."""
+    plt.figure(figsize=(6, 4))
+    labels = [str(b) for b in results["bits"]]
+    means = results["loss_mean"]
+    stds = results["loss_std"]
+
+    x = np.arange(len(labels))
+    colors = ["#1f77b4"] + ["#ff7f0e"] * (len(labels) - 1)
+    bars = plt.bar(x, means, yerr=stds, capsize=4,
+                   color=colors, edgecolor="black", linewidth=0.8)
+    plt.xticks(x, labels)
+    plt.xlabel("Phase resolution")
+    plt.ylabel(r"Test loss $\mathcal{L}(\boldsymbol{\theta}^*)$")
+    plt.title("Effect of discrete phase quantisation on performance")
+    plt.grid(True, alpha=0.3, axis='y')
+    plt.tight_layout()
+    plt.savefig(save_path, bbox_inches='tight')
+    plt.savefig(save_path.replace('.pdf', '.png'), dpi=300, bbox_inches='tight')
+    print(f"Saved {save_path}")
 
 # ============================================================
 # 7. Main — Day 1 smoke + Day 2 iteration-matched comparison
@@ -306,3 +578,27 @@ if __name__ == "__main__":
     plt.tight_layout()
     plt.savefig("comparison.png", dpi=150)
     print("\nSaved comparison.png")
+
+    # ============================================================
+    # Layer-count sensitivity sweep
+    # ============================================================
+    print("\n" + "=" * 60)
+    print("Starting layer-count sweep (this will take ~60-90 minutes)")
+    print("=" * 60)
+    layer_counts = [2, 4, 6, 8]
+    sweep_results = sweep_layer_count(layer_counts, cfg, n_test=50)
+    plot_layer_sweep(sweep_results)
+    print("Sweep complete!")
+
+    # ============================================================
+    # Wall-clock timing
+    # ============================================================
+    timing_results = timing_comparison(model, cfg, n_channels=50)
+
+    # ============================================================
+    # Discrete phase quantisation study
+    # ============================================================
+    discrete_results = discrete_phase_study(model, cfg,
+                                             bit_levels=(1, 2, 3, 4),
+                                             n_channels=100)
+    plot_discrete_phase(discrete_results)
